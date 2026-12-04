@@ -47,8 +47,12 @@ if (!html.includes("annualMonthLabels=['Ene','Feb','Mar','Abr','May','Jun','Jul'
   throw new Error('El gráfico anual no contempla los doce meses');
 }
 
-if (!html.includes("action:'annualDashboard'")) {
-  throw new Error('El resumen anual no usa la consulta consolidada');
+if (html.includes("action:'annualDashboard'")) {
+  throw new Error('El navegador no debe depender del endpoint anual para cargar el resumen');
+}
+
+if (!html.includes('comparisonDashboard(key,true)') || !html.includes('meses cargados')) {
+  throw new Error('Falta la carga anual progresiva y silenciosa');
 }
 
 if (!backend.includes('action === "annualDashboard"') || !backend.includes('slimAnnualMonth')) {
