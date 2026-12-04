@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 
 const html = fs.readFileSync(new URL('../gestion.html', import.meta.url), 'utf8');
+const backend = fs.readFileSync(new URL('../netlify/functions/bruner.ts', import.meta.url), 'utf8');
 
 const requiredIds = [
   'monthlyTab',
@@ -44,6 +45,18 @@ if (!html.includes('Inscripciones discriminadas por curso')) {
 
 if (!html.includes("annualMonthLabels=['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic']")) {
   throw new Error('El gráfico anual no contempla los doce meses');
+}
+
+if (!html.includes("action:'annualDashboard'")) {
+  throw new Error('El resumen anual no usa la consulta consolidada');
+}
+
+if (!backend.includes('action === "annualDashboard"') || !backend.includes('slimAnnualMonth')) {
+  throw new Error('Falta el endpoint anual optimizado');
+}
+
+if (!html.includes('No se pudo conectar con Bruner. Revisá la conexión y reintentá.')) {
+  throw new Error('Falta el mensaje de conexión comprensible');
 }
 
 const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];

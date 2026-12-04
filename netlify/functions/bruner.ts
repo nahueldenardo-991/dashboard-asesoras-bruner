@@ -48,6 +48,9 @@ export default async (request: Request) => {
     } catch {
       // El caché es una optimización: nunca debe dejar los paneles sin acceso.
     }
+    if (action === "annualDashboard") {
+      return annualDashboard(incoming, sharedStore);
+    }
     if (sharedStore && action === "partnerDashboard" && incoming.searchParams.get("refresh") !== "1" && incoming.searchParams.get("incomeRefresh") !== "1") {
       const token = incoming.searchParams.get("token") || "";
       const month = incoming.searchParams.get("month") || "";
@@ -143,4 +146,106 @@ function json(value: unknown, status = 200) {
     status,
     headers: { ...corsHeaders(), "Content-Type": "application/json; charset=utf-8" },
   });
+}
+
+type DashboardData = Record<string, unknown>;
+type DashboardCache = { savedAt?: number; data?: DashboardData };
+
+async function annualDashboard(incoming: URL, store: ReturnType<typeof getStore> | null) {
+  const token = incoming.searchParams.get("token") || "";
+  const year = incoming.searchParams.get("year") || "";
+  const requested = (incoming.searchParams.get("months") || "")
+    .split(",")
+    .map((month) => month.trim())
+    .filter((month) => /^\d{4}-\d{2}$/.test(month) && month.startsWith(year + "-"));
+  const months = [...new Set(requested)].sort();
+  if (!token || !/^\d{4}$/.test(year) || !months.length || months.length > 12) {
+    return json({ ok: false, error: "Período anual inválido." }, 400);
+  }
+
+  let sessionValid = false;
+  if (store) {
+    try {
+      const session = await store.get("management-sessions/" + token, { type: "json" }) as { expiresAt?: number } | null;
+      sessionValid = Number(session?.expiresAt) > Date.now();
+    } catch {
+      // Sin sesión compartida se valida cada consulta contra Apps Script.
+    }
+  }
+
+  const latestMonth = months[months.length - 1];
+  const forceLatest = incoming.searchParams.get("refresh") === "1";
+  const results: Array<DashboardData | null> = new Array(months.length).fill(null);
+  const missing: string[] = [];
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < months.length) {
+      const index = cursor++;
+      const month = months[index];
+      try {
+        let cached: DashboardCache | null = null;
+        if (store && sessionValid) {
+          try {
+            cached = await store.get("management-dashboard/" + month, { type: "json" }) as DashboardCache | null;
+          } catch {
+            // Si el caché puntual falla, se consulta la fuente.
+          }
+        }
+        const historical = month < latestMonth;
+        const cacheFresh = cached?.data && (historical || (!forceLatest && Date.now() - Number(cached.savedAt || 0) < 300000));
+        const data = cacheFresh ? cached!.data! : await fetchPartnerDashboard(token, month);
+        if (!cacheFresh && store) {
+          try {
+            await store.setJSON("management-dashboard/" + month, { savedAt: Date.now(), data });
+          } catch {
+            // La respuesta sigue siendo válida aunque no se pueda guardar.
+          }
+        }
+        results[index] = slimAnnualMonth(data, month);
+      } catch {
+        missing.push(month);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(2, months.length) }, () => worker()));
+  const available = results.filter((item): item is DashboardData => Boolean(item));
+  if (!available.length) {
+    return json({ ok: false, error: "No se pudieron cargar los meses del resumen anual. Reintentá en unos segundos." }, 502);
+  }
+  return json({ ok: true, year, months: available, missing });
+}
+
+async function fetchPartnerDashboard(token: string, month: string): Promise<DashboardData> {
+  const target = new URL(APPS_SCRIPT_URL);
+  target.search = new URLSearchParams({ action: "partnerDashboard", token, month, refresh: "0" }).toString();
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(target, { redirect: "follow", headers: { Accept: "application/json" } });
+      const body = await response.text();
+      if (!response.ok) throw new Error(`Google respondió ${response.status}`);
+      const parsed = JSON.parse(body) as DashboardData;
+      if (!parsed.ok) throw new Error(String(parsed.error || "Sesión inválida."));
+      return parsed;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("No se pudo consultar el mes.");
+}
+
+function slimAnnualMonth(data: DashboardData, fallbackMonth: string): DashboardData {
+  const income = data.income as { daily?: Array<{ amount?: number }> } | undefined;
+  const incomeTotal = (income?.daily || []).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  return {
+    month: String(data.month || fallbackMonth),
+    sales: Number(data.sales) || 0,
+    totalAmount: Number(data.totalAmount) || 0,
+    scholarships: Number(data.scholarships) || 0,
+    totalEnrolled: Number(data.totalEnrolled) || 0,
+    courses: Array.isArray(data.courses) ? data.courses : [],
+    incomeTotal,
+  };
 }
